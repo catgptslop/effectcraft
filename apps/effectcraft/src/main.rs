@@ -735,9 +735,14 @@ fn wgpu_options(backends: Option<eframe::wgpu::Backends>) -> eframe::WgpuConfigu
     use eframe::egui_wgpu::WgpuSetup;
     let mut config = eframe::WgpuConfiguration::default().with_surface_config(eframe::SurfaceConfig::LOW_LATENCY);
     if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
-        if let Some(b) = backends {
-            setup.instance_descriptor.backends = b;
-        }
+        setup.instance_descriptor.backends = match backends {
+            Some(b) => b,
+            // Automatic: the APIs the GPU compositor runs on. OpenGL is the explicit
+            // compatibility choice: a GL window can't run the compositor, and on Windows
+            // loading the WGL backend beside DirectX 12 and Vulkan crashed hybrid-GPU laptops
+            // at startup (#2115). `WGPU_BACKEND` still overrides Automatic.
+            None => eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::PRIMARY),
+        };
         // Nothing draws or dispatches indirectly, so wgpu's check of indirect arguments only costs
         // a compute shader when the device is created, one that Metal can't compile on an Intel
         // Iris Pro: the device is lost and the window never opens.
@@ -984,6 +989,25 @@ mod tests {
         ] {
             assert!(!is_nightly_version_query(query.clone()), "{query:?}");
         }
+    }
+
+    /// Automatic opens the window on the compositor's APIs only; OpenGL is the explicit choice
+    /// (a GL window can't run the GPU compositor, and loading it beside DX12/Vulkan crashed
+    /// hybrid-GPU laptops, #2115). `WGPU_BACKEND` still chooses.
+    #[test]
+    fn automatic_window_graphics_never_includes_opengl() {
+        if std::env::var_os("WGPU_BACKEND").is_some() {
+            return;
+        }
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(auto) = super::wgpu_options(None).wgpu_setup else {
+            panic!("the default setup creates its own instance");
+        };
+        assert!(!auto.instance_descriptor.backends.contains(eframe::wgpu::Backends::GL));
+        assert!(auto.instance_descriptor.backends.contains(eframe::wgpu::Backends::PRIMARY));
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(gl) = super::wgpu_options(Some(eframe::wgpu::Backends::GL)).wgpu_setup else {
+            panic!("the default setup creates its own instance");
+        };
+        assert_eq!(gl.instance_descriptor.backends, eframe::wgpu::Backends::GL);
     }
 
     /// The window's wgpu instance skips indirect-call validation (Intel Metal, #1153).

@@ -4,9 +4,20 @@ use crate::ViewerTexture;
 /// The status line while the GPU compositor's worker thread is still building its pipelines
 /// (see [`EffectcraftApp::init_gpu`]).
 pub const GPU_PREPARING: &str = "Preparing the GPU compositor… (compositing on the CPU until it is ready)";
+/// The compositor built by [`EffectcraftApp::build_gpu`]: `shared_with_window` is false when it
+/// runs on a device of its own because the window's device can't run it (a window on OpenGL, or a
+/// graphics API whose shader compiler rejects the kernels). Effects and renders then use that
+/// device; the viewer preview composites on the CPU because it can't share its textures with
+/// egui-wgpu.
+#[derive(Clone)]
+pub struct BuiltGpu {
+    pub gpu: effectcraft_gpu::Gpu,
+    pub shared_with_window: bool,
+}
+
 /// What the compositor's worker thread hands back: the compositor, why the device can't run it,
 /// or the payload of a panic in the graphics backend.
-pub type GpuBuild = std::thread::Result<Result<effectcraft_gpu::Gpu, String>>;
+pub type GpuBuild = std::thread::Result<Result<BuiltGpu, String>>;
 
 impl EffectcraftApp {
     pub fn render_source(&self) -> RenderSource {
@@ -244,8 +255,35 @@ impl EffectcraftApp {
         let _ = ctx;
         // Backend validation can panic on shader compilation even when device creation
         // succeeded. Keep the document and the egui renderer, and use CPU compositing.
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| effectcraft_gpu::Gpu::new(&rs.adapter, rs.device.clone(), rs.queue.clone())));
+        let adapter = rs.adapter.clone();
+        let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::build_gpu(&adapter, device, queue)));
         self.attach_gpu(built, Some(rs));
+    }
+
+    /// Build the compositor on the window's device; when that device can't run it (OpenGL, WebGL2
+    /// limits, or a kernel its shader compiler rejects), try a device of its own on a
+    /// compute-capable adapter instead (DirectX 12, Vulkan or Metal). That keeps GPU compositing
+    /// working from a GL window (the launch guard's OpenGL fallback) and on Vulkan when DirectX 12's
+    /// FXC rejects a kernel (#2115).
+    fn build_gpu(adapter: &eframe::wgpu::Adapter, device: eframe::wgpu::Device, queue: eframe::wgpu::Queue) -> Result<BuiltGpu, String> {
+        match effectcraft_gpu::Gpu::new(adapter, device, queue) {
+            Ok(gpu) => Ok(BuiltGpu { gpu, shared_with_window: true }),
+            Err(shared_err) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                match effectcraft_gpu::Gpu::try_headless() {
+                    Ok(gpu) => {
+                        log::info!("GPU compositor on its own device: the window's device can't run it ({shared_err})");
+                        Ok(BuiltGpu { gpu, shared_with_window: false })
+                    }
+                    Err(own_err) => Err(format!("{shared_err}; no separate compositor device: {own_err}")),
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    Err(shared_err)
+                }
+            }
+        }
     }
 
     /// Start building the compositor on a `gpu-compositor` worker thread, which hands its result
@@ -264,7 +302,7 @@ impl EffectcraftApp {
                 if let Some(gate) = gate {
                     gate();
                 }
-                effectcraft_gpu::Gpu::new(&adapter, device, queue)
+                Self::build_gpu(&adapter, device, queue)
             }));
             // No receiver: the window closed, or the device failed, while this was running.
             let _ = tx.send(built);
@@ -310,7 +348,7 @@ impl EffectcraftApp {
     /// and the egui renderer either way; without a compositor the viewer composites on the CPU.
     fn attach_gpu(&mut self, built: GpuBuild, rs: Option<&eframe::egui_wgpu::RenderState>) {
         match built {
-            Ok(Ok(g)) => {
+            Ok(Ok(BuiltGpu { gpu: g, shared_with_window })) => {
                 if let Some(bridge) = &self.gpu_failures {
                     bridge.forward_to(g.context().device_failure_notifier());
                     if let Some(observer) = bridge.scoped_error_observer() {
@@ -320,15 +358,17 @@ impl EffectcraftApp {
                         return;
                     }
                 }
-                let Some(rs) = rs else {
+                if shared_with_window && rs.is_none() {
                     self.session.accel_note = Some("GPU compositor unavailable: the window has no wgpu device".into());
                     return;
-                };
+                }
                 log::info!("GPU compositor: {}", effectcraft_engine::render::Accelerator::name(&g));
-                self.session.accel_note = None;
+                self.session.accel_note = (!shared_with_window)
+                    .then(|| "GPU compositor on its own device: the viewer composites on the CPU while effects and renders use the GPU".to_string());
                 self.session.accel = Some(Arc::new(g.clone()));
                 self.gpu = Some(g);
-                self.wgpu = Some(rs.clone());
+                // Only a compositor on the window's device can leave the viewer's frames there.
+                self.wgpu = if shared_with_window { rs.cloned() } else { None };
             }
             Ok(Err(e)) => {
                 log::info!("GPU compositor unavailable: {e}");

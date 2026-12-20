@@ -71,7 +71,7 @@ mod app;
 mod clock;
 mod hooks;
 
-pub use app::{GPU_PREPARING, GpuBuild};
+pub use app::{BuiltGpu, GPU_PREPARING, GpuBuild};
 #[cfg(test)]
 use app::{MAX_PENDING_SHOTS, SCREENSHOT_SETTLE_PASSES, SCREENSHOT_SETTLE_S, SCREENSHOT_TIMEOUT_S};
 pub use clock::AppClock;

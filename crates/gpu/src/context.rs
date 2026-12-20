@@ -354,6 +354,128 @@ async fn adapter_by_name(_: &wgpu::Instance) -> Option<Result<wgpu::Adapter, Str
     None
 }
 
+/// The APIs the headless compositor (CLI, benchmarks, a compositor on its own device) uses by
+/// default: DirectX 12, Vulkan, Metal and WebGPU. OpenGL is left out: the compositor can't run
+/// on a GL device, and on Windows loading the WGL backend beside DirectX 12 and Vulkan crashed
+/// hybrid-GPU laptops at startup (#2115). `WGPU_BACKEND=gl` still asks for it explicitly.
+#[cfg(not(target_arch = "wasm32"))]
+fn default_backends() -> wgpu::Backends {
+    wgpu::Backends::PRIMARY
+}
+
+/// Order in which the headless compositor tries adapters: the device types wgpu's
+/// `request_adapter` prefers first (keep `None` neutral, as wgpu does), then the API order wgpu
+/// enumerates them in (Vulkan, Metal, DirectX 12, OpenGL). A stable sort keeps the first one
+/// tried the adapter wgpu would have picked, and every other one is the fallback when its
+/// compositor can't be built (for example FXC rejecting a DirectX 12 kernel, #613/#2115).
+#[cfg(not(target_arch = "wasm32"))]
+fn adapter_preference(device_type: wgpu::DeviceType, backend: wgpu::Backend, pref: wgpu::PowerPreference) -> (u8, u8) {
+    let device = match (pref, device_type) {
+        (wgpu::PowerPreference::None, _) => 0,
+        (wgpu::PowerPreference::LowPower, wgpu::DeviceType::IntegratedGpu) => 1,
+        (wgpu::PowerPreference::LowPower, wgpu::DeviceType::DiscreteGpu) => 2,
+        (wgpu::PowerPreference::HighPerformance, wgpu::DeviceType::DiscreteGpu) => 1,
+        (wgpu::PowerPreference::HighPerformance, wgpu::DeviceType::IntegratedGpu) => 2,
+        (_, wgpu::DeviceType::Other) => 3,
+        (_, wgpu::DeviceType::VirtualGpu) => 4,
+        (_, wgpu::DeviceType::Cpu) => 5,
+    };
+    let api = match backend {
+        wgpu::Backend::Vulkan => 0,
+        wgpu::Backend::Metal => 1,
+        wgpu::Backend::Dx12 => 2,
+        wgpu::Backend::Gl => 3,
+        _ => 4,
+    };
+    (device, api)
+}
+
+/// Text of a panic payload, for an error string.
+#[cfg(not(target_arch = "wasm32"))]
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("panic")
+}
+
+/// Request a device on `adapter` with the compositor's limits, then build the context on it.
+/// A backend panic while compiling the pipelines is an error here, not a crash (native).
+async fn context_on_adapter(adapter: &wgpu::Adapter, device_error: impl FnOnce(wgpu::RequestDeviceError) -> String) -> Result<GpuContext, String> {
+    let limits = adapter.limits();
+    let required_limits = wgpu::Limits {
+        max_texture_dimension_2d: limits.max_texture_dimension_2d.min(16384),
+        max_buffer_size: limits.max_buffer_size,
+        ..wgpu::Limits::default()
+    };
+    let (device, queue) = adapter.request_device(&device_descriptor(required_limits)).await.map_err(device_error)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| GpuContext::new(adapter, device, queue)))
+            .unwrap_or_else(|payload| Err(format!("GPU initialization panicked: {}", panic_text(&*payload))))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        GpuContext::new(adapter, device, queue)
+    }
+}
+
+/// Natively [`GpuContext::request`]: every adapter on the enabled backends is tried best-first
+/// until one builds the compositor, so a graphics API whose shader compiler rejects the kernels
+/// (DirectX 12/FXC, #613/#2115) or a broken adapter doesn't turn the GPU compositor off while
+/// Vulkan (or another adapter) works. `WGPU_ADAPTER_NAME` keeps its single named choice.
+#[cfg(not(target_arch = "wasm32"))]
+async fn request_native() -> Result<GpuContext, String> {
+    // Honour the same wgpu env vars as the viewer (WGPU_BACKEND, WGPU_DX12_COMPILER,
+    // WGPU_VALIDATION, WGPU_DEBUG, WGPU_POWER_PREF), plus WGPU_ADAPTER_NAME (CLI/headless
+    // only for now; the viewer ignores it). Not full parity: the viewer also changes
+    // instance flags. Note: with_env() also resets memory_budget_thresholds to their default
+    // (unused here).
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = default_backends();
+    let desc = desc.with_env();
+    let backends = desc.backends;
+    let instance = wgpu::Instance::new(desc);
+    if let Some(named) = adapter_by_name(&instance).await {
+        let adapter = named?;
+        let name = adapter.get_info().name;
+        let context = context_on_adapter(&adapter, |e| format!("no device on {name} (picked by WGPU_ADAPTER_NAME): {e}")).await?;
+        crate::readback::install(&context.device, &context.readbacks);
+        return Ok(context);
+    }
+    let pref = power_pref_from_env();
+    let mut adapters = instance.enumerate_adapters(backends).await;
+    adapters.sort_by_key(|a| {
+        let i = a.get_info();
+        adapter_preference(i.device_type, i.backend, pref)
+    });
+    if adapters.is_empty() {
+        return Err(format!("no adapter on the enabled backends ({backends:?})"));
+    }
+    let mut failures: Vec<(String, wgpu::Backend, String)> = Vec::new();
+    for adapter in adapters {
+        let info = adapter.get_info();
+        match context_on_adapter(&adapter, |e| format!("no device: {e}")).await {
+            Ok(context) => {
+                if !failures.is_empty() {
+                    let skipped: Vec<String> = failures.iter().map(|(n, b, e)| format!("{n} ({b:?}): {e}")).collect();
+                    log::warn!("gpu: {} ({:?}) runs the compositor after another adapter failed: {}", info.name, info.backend, skipped.join("; "));
+                }
+                // This path owns the device; install handlers only after construction succeeds.
+                crate::readback::install(&context.device, &context.readbacks);
+                return Ok(context);
+            }
+            Err(e) => {
+                log::warn!("gpu: {} ({:?}) can't run the compositor: {e}", info.name, info.backend);
+                failures.push((info.name, info.backend, e));
+            }
+        }
+    }
+    if failures.len() == 1 {
+        let (_, _, e) = failures.remove(0);
+        return Err(e);
+    }
+    let why: Vec<String> = failures.iter().map(|(n, b, e)| format!("{n} ({b:?}): {e}")).collect();
+    Err(format!("no adapter can run the compositor: {}", why.join("; ")))
+}
+
 impl Transfers {
     pub(crate) fn count(&self, up: bool, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1405,48 +1527,26 @@ impl GpuContext {
     }
 
     /// A device of its own on the best adapter, without blocking (a browser worker: WebGPU
-    /// only; natively any backend). `Err` says why there is none.
+    /// only; natively DirectX 12, Vulkan or Metal). `Err` says why there is none.
     pub async fn request() -> Result<GpuContext, String> {
-        #[allow(unused_mut)]
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Honour the same wgpu env vars as the viewer (WGPU_BACKEND, WGPU_DX12_COMPILER,
-            // WGPU_VALIDATION, WGPU_DEBUG, WGPU_POWER_PREF), plus WGPU_ADAPTER_NAME (CLI/headless
-            // only for now; the viewer ignores it). Not full parity: the viewer also changes
-            // instance flags and has a GL fallback.
-            // Note: with_env() also resets memory_budget_thresholds to their default (unused here).
-            desc = desc.with_env();
+            request_native().await
         }
         #[cfg(target_arch = "wasm32")]
         {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = wgpu::Backends::BROWSER_WEBGPU;
+            let instance = wgpu::Instance::new(desc);
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions { power_preference: power_pref_from_env(), ..Default::default() })
+                .await
+                .map_err(|e| format!("no adapter: {e}"))?;
+            let context = context_on_adapter(&adapter, &adapter.get_info().name, |e| format!("no device: {e}")).await?;
+            // This path owns the device; install handlers only after construction succeeds.
+            crate::readback::install(&context.device, &context.readbacks);
+            Ok(context)
         }
-        let instance = wgpu::Instance::new(desc);
-        let (adapter, by_name) = match adapter_by_name(&instance).await {
-            Some(a) => (a?, true),
-            None => (
-                instance
-                    .request_adapter(&wgpu::RequestAdapterOptions { power_preference: power_pref_from_env(), ..Default::default() })
-                    .await
-                    .map_err(|e| format!("no adapter: {e}"))?,
-                false,
-            ),
-        };
-        let limits = adapter.limits();
-        let required_limits = wgpu::Limits {
-            max_texture_dimension_2d: limits.max_texture_dimension_2d.min(16384),
-            max_buffer_size: limits.max_buffer_size,
-            ..wgpu::Limits::default()
-        };
-        let (device, queue) = adapter.request_device(&device_descriptor(required_limits)).await.map_err(|e| match by_name {
-            true => format!("no device on {} (picked by WGPU_ADAPTER_NAME): {e}", adapter.get_info().name),
-            false => format!("no device: {e}"),
-        })?;
-        let context = GpuContext::new(&adapter, device, queue)?;
-        // This path owns the device; install handlers only after construction succeeds.
-        crate::readback::install(&context.device, &context.readbacks);
-        Ok(context)
     }
 
     /// A device of its own on the best adapter (CLI, tests, benchmarks). `None` when no
@@ -2561,6 +2661,41 @@ mod pool_stall_tests {
         assert_eq!(p.stalled, 0);
         p.dying.store(0, Relaxed);
         assert_eq!(p.frame_end(), 0);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod adapter_order_tests {
+    use super::{adapter_preference, default_backends};
+    use wgpu::{Backend, DeviceType, PowerPreference};
+
+    #[test]
+    fn default_backends_leave_out_opengl() {
+        let b = default_backends();
+        assert!(!b.contains(wgpu::Backends::GL));
+        assert!(b.contains(wgpu::Backends::VULKAN));
+        assert!(b.contains(wgpu::Backends::DX12));
+        assert!(b.contains(wgpu::Backends::METAL));
+    }
+
+    #[test]
+    fn discrete_gpu_comes_first_on_high_performance_and_vulkan_breaks_ties() {
+        let order = |dt, api| adapter_preference(dt, api, PowerPreference::HighPerformance);
+        assert!(order(DeviceType::DiscreteGpu, Backend::Dx12) < order(DeviceType::IntegratedGpu, Backend::Vulkan));
+        assert!(order(DeviceType::DiscreteGpu, Backend::Vulkan) < order(DeviceType::DiscreteGpu, Backend::Dx12));
+        assert!(order(DeviceType::DiscreteGpu, Backend::Dx12) < order(DeviceType::Cpu, Backend::Vulkan));
+    }
+
+    #[test]
+    fn low_power_prefers_integrated_and_none_keeps_api_order() {
+        let low = |dt, api| adapter_preference(dt, api, PowerPreference::LowPower);
+        assert!(low(DeviceType::IntegratedGpu, Backend::Dx12) < low(DeviceType::DiscreteGpu, Backend::Vulkan));
+        let none = |api| adapter_preference(DeviceType::DiscreteGpu, api, PowerPreference::None);
+        assert!(none(Backend::Vulkan) < none(Backend::Dx12));
+        assert_eq!(
+            adapter_preference(DeviceType::Cpu, Backend::Vulkan, PowerPreference::None),
+            adapter_preference(DeviceType::DiscreteGpu, Backend::Vulkan, PowerPreference::None)
+        );
     }
 }
 

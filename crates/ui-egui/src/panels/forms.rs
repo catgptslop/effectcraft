@@ -480,7 +480,7 @@ fn project_settings_form(s: &effectcraft_engine::Session) -> (String, Vec<Field>
         l if l.starts_with("32") => 2,
         _ => 0,
     };
-    (
+    let (title, mut fields) = (
         "Project Settings".into(),
         vec![
             Field::choice(
@@ -571,7 +571,13 @@ fn project_settings_form(s: &effectcraft_engine::Session) -> (String, Vec<Field>
                 usize::from(!st.gpu_acceleration),
             ),
         ],
-    )
+    );
+    // The row above only says there is no GPU; say why the compositor is off (OpenGL window,
+    // shader compiler rejection, adapter retired, …) instead of leaving it unexplained (#2115).
+    if let Some(why) = s.accel_note.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+        fields.push(Field::note("gpuNote", why));
+    }
+    (title, fields)
 }
 
 /// The Export Adobe Premiere Pro Project dialog's title and fields.
@@ -1385,6 +1391,19 @@ mod tests {
             options.as_slice(),
             &[("GPU Acceleration (no GPU: software)".to_string(), json!("gpu")), ("Software Rendering".to_string(), json!("software"))]
         );
+    }
+
+    #[test]
+    fn project_settings_says_why_the_gpu_compositor_is_off() {
+        crate::i18n::set_current("en");
+        let mut s = effectcraft_engine::Session::default();
+        s.accel_note = Some("GPU compositor unavailable: no usable adapter".into());
+        let (_, fields) = project_settings_form(&s);
+        let note = fields.iter().find(|field| field.key == "gpuNote").expect("the reason is shown beside the renderer choice");
+        assert!(matches!(&note.kind, FieldKind::Note(t) if t.contains("no usable adapter")), "{note:?}");
+        s.accel_note = None;
+        let (_, fields) = project_settings_form(&s);
+        assert!(fields.iter().all(|field| field.key != "gpuNote"), "no reason line while the GPU compositor works");
     }
 
     #[test]
